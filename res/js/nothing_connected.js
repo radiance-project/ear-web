@@ -117,41 +117,86 @@ async function scanNewDevicesFastpair() {
 		return;
 	}
 
-	if (sppPort) {
-		console.log('connected to a Bluetooth Serial Port Profile port, waiting for id data...', sppPort.getInfo());
-		console.log(sppPort);
-		await sppPort.open({ baudRate: 9600 });
-		//read from the serial port
-		const reader = sppPort.readable.getReader();
+	document.getElementById("scan_button-c").innerText = "Detecting model...";
+	console.log('connected to a Bluetooth Serial Port Profile port, waiting for id data...', sppPort.getInfo());
+	let modelID = null;
+	try {
+		modelID = await readFastpairModelID(sppPort);
+	}
+	catch (error) {
+		console.error('Connection failed', error);
+		document.getElementById("scan_button-c").innerText = "Connection failed";
+		setTimeout(function () {
+			window.location.reload();
+		}, 3000);
+		return;
+	}
+
+	const modelInfo = getModelFromFastpair(modelID);
+	if (modelInfo) {
+		switchViewFromModelID(modelInfo, modelID);
+	}
+	else {
+		console.log("Model not detected, id: " + modelID);
+		showModelPicker();
+	}
+}
+
+// some firmwares (e.g. CMF Buds 2 Plus 1.0.1.54) never send the model ID
+const FASTPAIR_ID_TIMEOUT_MS = 5000;
+
+async function readFastpairModelID(port) {
+	await port.open({ baudRate: 9600 });
+	const reader = port.readable.getReader();
+	const timeout = setTimeout(() => reader.cancel(), FASTPAIR_ID_TIMEOUT_MS);
+	const received = [];
+	try {
 		while (true) {
 			const { value, done } = await reader.read();
-			//console.log(value);
-			//print hex string of the received data
-			var string = "";
-			for (let i = 0; i < value.length; i++) {
-				//fill the string with leading zero if needed
-				string += (value[i] < 16 ? "0" : "") + value[i].toString(16);
-			}
 			if (done) {
-				// Allow the serial port to be closed later.
-				reader.releaseLock();
-				break;
+				return null;
 			}
-			//if received data is 7 bytes long, disconnect
-			if (value.length == 7) {
-				console.log("Received id data: " + string);
-				reader.releaseLock();
-				await sppPort.close();
-				var modelID = string.substring(8, 14).toUpperCase();
-				var modelInfo = getModelFromFastpair(modelID);
-				if (modelInfo) {
-					switchViewFromModelID(modelInfo, modelID);
-				}
-				else {
-                    document.getElementById("scan_button-c").innerText = "Incompatible Device";
-                }
-				break;
+			console.log("Received id data: " + fastpairHex(value));
+			received.push(...value);
+			const modelID = findFastpairModelID(received);
+			if (modelID) {
+				return modelID;
 			}
 		}
 	}
+	finally {
+		clearTimeout(timeout);
+		reader.releaseLock();
+		await port.close();
+	}
+}
+
+// message stream: [group][code][length BE16][data]; reads may split or merge messages
+function findFastpairModelID(bytes) {
+	let offset = 0;
+	while (offset + 4 <= bytes.length) {
+		const [group, code, lengthHigh, lengthLow] = bytes.slice(offset, offset + 4);
+		const end = offset + 4 + ((lengthHigh << 8) | lengthLow);
+		if (group === 0x03 && code === 0x01 && end === offset + 7 && end <= bytes.length) {
+			return fastpairHex(bytes.slice(offset + 4, end)).toUpperCase();
+		}
+		offset = end;
+	}
+	return null;
+}
+
+function fastpairHex(bytes) {
+	return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function showModelPicker() {
+	const picker = document.createElement("select");
+	picker.id = "model_picker";
+	picker.add(new Option("Model not detected - choose it", ""));
+	for (const [id, model] of Object.entries(FASTPAIR_MODELS)) {
+		const color = model.duoImg.split("_")[1];
+		picker.add(new Option(`${model.name} - ${color} (${model.altBase || model.base})`, id));
+	}
+	picker.onchange = () => switchViewFromModelID(getModelFromFastpair(picker.value), picker.value);
+	document.getElementById("scan_button").replaceWith(picker);
 }
